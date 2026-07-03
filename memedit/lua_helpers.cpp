@@ -14,8 +14,8 @@ template <>
 double lua_to<double>(lua_State* L, int index) { return lua_tonumber(L, index); }
 template <>
 const char* lua_to<const char*>(lua_State* L, int index) { return lua_tostring(L, index); }
-template <>
-std::string* lua_to<std::string*>(lua_State* L, int index) { return &std::string(lua_tostring(L, index)); }
+// Note: std::string* specialization removed - returning address of temporary is UB.
+// Use const char* instead (line 16) which already handles string extraction.
 
 template <typename type>
 void lua_push(lua_State* L, type value) { lua_pushinteger(L, value); }

@@ -40,7 +40,7 @@ int log(lua_State* L, int n)                          { return log<int>(L, n); }
 int log(lua_State* L, unsigned int n)                 { return log<unsigned int>(L, n); }
 int log(lua_State* L, bool b)                         { return log<bool>(L, b); }
 int log(lua_State* L, char b)                         { return log<char>(L, b); }
-int log(lua_State* L, BYTE b)                         { return log<BYTE>(L, b); }
+int log(lua_State* L, unsigned char b)                { return log<unsigned char>(L, b); }
 int log(lua_State* L, float f)                        { return log<float>(L, f); }
 
 int logf(lua_State* L, std::string s, std::string c)  { return logf<std::string>(L, s, c); }
@@ -49,5 +49,5 @@ int logf(lua_State* L, std::string s, int n)          { return logf<int>(L, s, n
 int logf(lua_State* L, std::string s, unsigned int n) { return logf<unsigned int>(L, s, n); }
 int logf(lua_State* L, std::string s, bool b)         { return logf<bool>(L, s, b); }
 int logf(lua_State* L, std::string s, char b)         { return logf<bool>(L, s, b); }
-int logf(lua_State* L, std::string s, BYTE b)         { return logf<BYTE>(L, s, b); }
+int logf(lua_State* L, std::string s, unsigned char b) { return logf<unsigned char>(L, s, b); }
 int logf(lua_State* L, std::string s, float f)        { return logf<float>(L, s, f); }

@@ -6,7 +6,7 @@
 int set_userdata_metatable(lua_State* L) {
 	void* userdata = (void*)lua_touserdata(L, 1);
 	luaL_argcheck(L, userdata != NULL, 1, "`userdata` expected");
-	luaL_argcheck(L, lua_istable(L, 2) == TRUE, 2, "`table` expected");
+	luaL_argcheck(L, lua_istable(L, 2) != 0, 2, "`table` expected");
 
 	lua_setmetatable(L, 1);
 

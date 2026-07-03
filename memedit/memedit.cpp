@@ -14,7 +14,11 @@
 #include "lua_game.h"
 #include "lua_space_damage.h"
 
+#if defined(_WIN32)
 #define DLLEXPORT __declspec(dllexport)
+#else
+#define DLLEXPORT __attribute__((visibility("default")))
+#endif
 
 extern "C" DLLEXPORT int luaopen_memedit(lua_State* L) {
 	int n = lua_gettop(L);

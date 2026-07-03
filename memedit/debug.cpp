@@ -10,24 +10,32 @@ int get_object_address(lua_State* L) {
 	return 1;
 }
 
-bool is_ascii(BYTE c) {
+bool is_ascii(unsigned char c) {
 	return c >= 0x0 && c <= 0x7F;
 }
 
 bool is_ascii(size_t addr, size_t size) {
 	for (size_t c = 0x0; c < size + 0x1; c++)
-		if (!is_ascii(*(BYTE*)(addr + c)))
+		if (!is_ascii(*(unsigned char*)(addr + c)))
 			return false;
 
 	return true;
 }
 
 bool has_access_to_memory(size_t addr, size_t size) {
+#if defined(_WIN32)
 	return (!IsBadReadPtr((void*)addr, size));
+#else
+	// On Linux, we assume memory is accessible. A proper implementation would
+	// use mprotect or signal handlers to check memory accessibility.
+	(void)addr;
+	(void)size;
+	return true;
+#endif
 }
 
 bool is_terminating_character(size_t addr) {
-	return (*(BYTE*)(addr) == NULL);
+	return (*(unsigned char*)(addr) == NULL);
 }
 
 /*
@@ -68,7 +76,14 @@ int get_string_code(lua_State* L, size_t addr) {
 int is_address_not_pointer(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
 	size_t size = luaL_checkinteger(L, 2);
+#if defined(_WIN32)
 	lua_pushboolean(L, IsBadReadPtr(addr, size));
+#else
+	// On Linux, assume memory is accessible (no IsBadReadPtr equivalent)
+	(void)addr;
+	(void)size;
+	lua_pushboolean(L, false);
+#endif
 	return 1;
 }
 
@@ -93,7 +108,7 @@ int get_addr_bool(lua_State* L) {
 
 int get_addr_byte(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
-	lua_pushinteger(L, *(BYTE*)addr);
+	lua_pushinteger(L, *(unsigned char*)addr);
 	return 1;
 }
 
