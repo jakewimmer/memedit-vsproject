@@ -2,7 +2,21 @@
 #include "debug.h"
 #include "lua_obj.h"
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
+#endif
+
+// Offset of the length field inside a std::string. MSVC (32-bit Windows game)
+// stores it at 0x10 with SSO chars inline at offset 0; libstdc++ (64-bit native
+// Linux game) stores _M_string_length at 0x8 with _M_p at offset 0 always
+// pointing at the chars.
+#if defined(_WIN32)
 const size_t STRING_LENGTH = 0x10;
+#else
+const size_t STRING_LENGTH = 0x8;
+#endif
 
 int get_object_address(lua_State* L) {
 	lua_obj obj(L, 1);
@@ -23,14 +37,36 @@ bool is_ascii(size_t addr, size_t size) {
 }
 
 bool has_access_to_memory(size_t addr, size_t size) {
+	if (size == 0)
+		return true;
 #if defined(_WIN32)
 	return (!IsBadReadPtr((void*)addr, size));
 #else
-	// On Linux, we assume memory is accessible. A proper implementation would
-	// use mprotect or signal handlers to check memory accessibility.
-	(void)addr;
-	(void)size;
-	return true;
+	// No IsBadReadPtr on Linux. Probe readability without faulting: ask the kernel
+	// to copy the bytes into a pipe. write() validates the source buffer and
+	// returns EFAULT (n < 0) for unreadable memory instead of crashing. Drain what
+	// was written so the (nonblocking) pipe never fills across repeated probes.
+	// The scanner runs single-threaded on the game's frame thread, so a static
+	// pipe is safe. Falls back to "inaccessible" if the pipe cannot be created.
+	static int probe_fds[2] = { -1, -1 };
+	if (probe_fds[0] < 0) {
+		if (pipe(probe_fds) != 0)
+			return false;
+		fcntl(probe_fds[0], F_SETFL, O_NONBLOCK);
+		fcntl(probe_fds[1], F_SETFL, O_NONBLOCK);
+	}
+	ssize_t written = write(probe_fds[1], (const void*)addr, size);
+	if (written > 0) {
+		char drain[256];
+		ssize_t remaining = written;
+		while (remaining > 0) {
+			ssize_t got = read(probe_fds[0], drain, sizeof(drain));
+			if (got <= 0)
+				break;
+			remaining -= got;
+		}
+	}
+	return written == (ssize_t)size;
 #endif
 }
 
@@ -46,31 +82,45 @@ bool is_terminating_character(size_t addr) {
 	2: possible std::string >= 16 characters and a terminating character.
 */
 int get_string_code(lua_State* L, size_t addr) {
-	size_t character_count = *(size_t*)(addr + STRING_LENGTH);
-
-	if (character_count == 0)
+	// The whole std::string header must be readable before we dereference it -- a
+	// bad candidate address would otherwise fault here during scanning.
+	if (!has_access_to_memory(addr, sizeof(std::string)))
 		return 0;
 
-	else if (character_count <= 0xFF) {
-		if (character_count > 0xF)
-			addr = *(size_t*)addr;
+	size_t character_count = *(size_t*)(addr + STRING_LENGTH);
 
-		if (!has_access_to_memory(addr, character_count))
+	if (character_count == 0 || character_count > 0xFF)
+		return 0;
+
+#if defined(_WIN32)
+	// MSVC std::string: SSO chars are inline at offset 0; a long string stores its
+	// data pointer at offset 0.
+	if (character_count > 0xF)
+		addr = *(size_t*)addr;
+#else
+	// libstdc++ std::string: _M_p (offset 0) always points at the chars -- the
+	// local buffer at offset 0x10 for SSO, or the heap for long strings. For an
+	// SSO string _M_p must equal addr + 0x10; that invariant is a strong check
+	// that rejects non-string memory.
+	{
+		size_t data = *(size_t*)addr;
+		if (character_count < 0x10 && data != addr + 0x10)
 			return 0;
-
-		if (!is_ascii(addr, character_count))
-			return 0;
-
-		if (!is_terminating_character(addr + character_count))
-			return 0;
-
-		if (character_count > 0xF)
-			return 2;
-		else
-			return 1;
+		addr = data;
 	}
+#endif
 
-	return 0;
+	// is_ascii and the terminator check read character_count + 1 bytes.
+	if (!has_access_to_memory(addr, character_count + 1))
+		return 0;
+
+	if (!is_ascii(addr, character_count))
+		return 0;
+
+	if (!is_terminating_character(addr + character_count))
+		return 0;
+
+	return (character_count > 0xF) ? 2 : 1;
 }
 
 int is_address_not_pointer(lua_State* L) {
@@ -79,16 +129,22 @@ int is_address_not_pointer(lua_State* L) {
 #if defined(_WIN32)
 	lua_pushboolean(L, IsBadReadPtr(addr, size));
 #else
-	// On Linux, assume memory is accessible (no IsBadReadPtr equivalent)
-	(void)addr;
-	(void)size;
-	lua_pushboolean(L, false);
+	// "not a pointer" == the address is not readable memory.
+	lua_pushboolean(L, !has_access_to_memory((size_t)addr, size));
 #endif
 	return 1;
 }
 
+// These low-level readers are called by the scanner on candidate addresses that
+// may be unmapped. On Windows the scanner's IsBadReadPtr checks guard them; on
+// Linux an unreadable address faults, so each guards its own read and pushes nil
+// (the scanner treats nil as "no match") instead of crashing the game.
 int get_addr_int(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+	if (!has_access_to_memory((size_t)addr, sizeof(int))) {
+		lua_pushnil(L);
+		return 1;
+	}
 	lua_pushinteger(L, *(int*)addr);
 	return 1;
 }
@@ -96,38 +152,110 @@ int get_addr_int(lua_State* L) {
 int get_addr_float(lua_State* L)
 {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+	if (!has_access_to_memory((size_t)addr, sizeof(float))) {
+		lua_pushnil(L);
+		return 1;
+	}
 	lua_pushnumber(L, *(float*)addr);
 	return 1;
 }
 
 int get_addr_bool(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+	if (!has_access_to_memory((size_t)addr, sizeof(bool))) {
+		lua_pushnil(L);
+		return 1;
+	}
 	lua_pushboolean(L, *(bool*)addr);
 	return 1;
 }
 
 int get_addr_byte(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+	if (!has_access_to_memory((size_t)addr, sizeof(unsigned char))) {
+		lua_pushnil(L);
+		return 1;
+	}
 	lua_pushinteger(L, *(unsigned char*)addr);
+	return 1;
+}
+
+// Read an 8-byte value. Required to follow pointers on the 64-bit native Linux
+// game: getAddrInt reads only 4 bytes and truncates a 64-bit pointer to its low
+// half (memedit was written for the 32-bit Windows game). Addresses fit exactly
+// in Lua 5.1's double up to 2^53, well above the ~2^47 user-space range.
+int get_addr_long(lua_State* L) {
+	void* addr = (void*)luaL_checkinteger(L, 1);
+	if (!has_access_to_memory((size_t)addr, sizeof(int64_t))) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushinteger(L, (lua_Integer)*(int64_t*)addr);
 	return 1;
 }
 
 int get_addr_string(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+	// Validate the std::string object header is readable before dereferencing it.
+	if (!has_access_to_memory((size_t)addr, sizeof(std::string))) {
+		lua_pushnil(L);
+		return 1;
+	}
 	lua_pushstring(L, (static_cast<std::string*>(addr))->c_str());
 	return 1;
 }
+
+#if !defined(_WIN32)
+// A const char* field holds a raw pointer to a C-string (not a std::string). If
+// addr holds such a pointer to a short ASCII, null-terminated string, return that
+// pointer; otherwise 0. Recovers const char* fields (weapon/pawn class and
+// animation names) on 64-bit Linux, which get_string_code does not detect.
+static size_t get_c_string_ptr(size_t addr) {
+	if (!has_access_to_memory(addr, sizeof(void*)))
+		return 0;
+	size_t ptr = *(size_t*)addr;
+	if (ptr == 0 || !has_access_to_memory(ptr, 0x40))
+		return 0;
+	for (size_t i = 0; i < 0x40; i++) {
+		unsigned char c = *(unsigned char*)(ptr + i);
+		if (c == 0)
+			return (i > 0) ? ptr : 0;  // non-empty, null-terminated
+		if (!is_ascii(c))
+			return 0;
+	}
+	return 0;  // no terminator within the probed window
+}
+#endif
 
 int get_addr_value(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
 	int string_code = get_string_code(L, (size_t)addr);
 
-	if (string_code == 1)
-		lua_pushstring(L, (const char*)(addr));
-	else if (string_code == 2)
-		lua_pushstring(L, (const char*)(*(void**)addr));
-	else
+	if (string_code != 0) {
+#if defined(_WIN32)
+		// MSVC: SSO chars inline at addr (code 1); long string via pointer (code 2).
+		lua_pushstring(L, (string_code == 1) ? (const char*)addr
+		                                     : (const char*)(*(void**)addr));
+#else
+		// libstdc++: _M_p (offset 0) points at the chars for both SSO and heap.
+		lua_pushstring(L, *(const char**)addr);
+#endif
+		return 1;
+	}
+
+#if !defined(_WIN32)
+	size_t cptr = get_c_string_ptr((size_t)addr);
+	if (cptr != 0) {
+		lua_pushstring(L, (const char*)cptr);
+		return 1;
+	}
+#endif
+
+	if (has_access_to_memory((size_t)addr, sizeof(int)))
 		lua_pushinteger(L, *(int*)addr);
+	else
+		// Unreadable candidate address during scanning; report nothing readable.
+		lua_pushnil(L);
 
 	return 1;
 }
@@ -169,6 +297,10 @@ void add_debug_functions(lua_State* L) {
 
 	lua_pushstring(L, "getAddrByte");
 	lua_pushcfunction(L, get_addr_byte);
+	lua_rawset(L, -3);
+
+	lua_pushstring(L, "getAddrLong");
+	lua_pushcfunction(L, get_addr_long);
 	lua_rawset(L, -3);
 
 	lua_pushstring(L, "getAddrString");
