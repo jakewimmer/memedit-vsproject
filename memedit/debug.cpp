@@ -8,14 +8,15 @@
 #include <cerrno>
 #endif
 
-// Offset of the length field inside a std::string. MSVC (32-bit Windows game)
-// stores it at 0x10 with SSO chars inline at offset 0; libstdc++ (64-bit native
-// Linux game) stores _M_string_length at 0x8 with _M_p at offset 0 always
-// pointing at the chars.
+// std::string layout differs by ABI. MSVC (32-bit Windows game) stores the length
+// at 0x10 with SSO chars inline at offset 0. The 64-bit native Linux game is built
+// with the OLD libstdc++ copy-on-write ABI (_GLIBCXX_USE_CXX11_ABI=0): the object
+// is a single pointer _M_p to the char data, and the Rep header {length, capacity,
+// refcount} sits immediately before it, so length = *(size_t*)(_M_p - COW_REP_OFF).
 #if defined(_WIN32)
 const size_t STRING_LENGTH = 0x10;
 #else
-const size_t STRING_LENGTH = 0x8;
+const size_t COW_REP_OFF = 0x18;  // sizeof(_Rep) = 3 * 8 bytes, ahead of the data
 #endif
 
 int get_object_address(lua_State* L) {
@@ -25,7 +26,7 @@ int get_object_address(lua_State* L) {
 }
 
 bool is_ascii(unsigned char c) {
-	return c >= 0x0 && c <= 0x7F;
+	return c <= 0x7F;  // unsigned char is always >= 0
 }
 
 bool is_ascii(size_t addr, size_t size) {
@@ -71,7 +72,7 @@ bool has_access_to_memory(size_t addr, size_t size) {
 }
 
 bool is_terminating_character(size_t addr) {
-	return (*(unsigned char*)(addr) == NULL);
+	return (*(unsigned char*)(addr) == '\0');
 }
 
 /*
@@ -81,7 +82,8 @@ bool is_terminating_character(size_t addr) {
 	1: possible string < 16 characters and a terminating character.
 	2: possible std::string >= 16 characters and a terminating character.
 */
-int get_string_code(lua_State* L, size_t addr) {
+int get_string_code(size_t addr) {
+#if defined(_WIN32)
 	// The whole std::string header must be readable before we dereference it -- a
 	// bad candidate address would otherwise fault here during scanning.
 	if (!has_access_to_memory(addr, sizeof(std::string)))
@@ -92,22 +94,25 @@ int get_string_code(lua_State* L, size_t addr) {
 	if (character_count == 0 || character_count > 0xFF)
 		return 0;
 
-#if defined(_WIN32)
 	// MSVC std::string: SSO chars are inline at offset 0; a long string stores its
 	// data pointer at offset 0.
 	if (character_count > 0xF)
 		addr = *(size_t*)addr;
 #else
-	// libstdc++ std::string: _M_p (offset 0) always points at the chars -- the
-	// local buffer at offset 0x10 for SSO, or the heap for long strings. For an
-	// SSO string _M_p must equal addr + 0x10; that invariant is a strong check
-	// that rejects non-string memory.
-	{
-		size_t data = *(size_t*)addr;
-		if (character_count < 0x10 && data != addr + 0x10)
-			return 0;
-		addr = data;
-	}
+	// libstdc++ COW std::string: the object is a single pointer _M_p to the chars;
+	// the length lives in the Rep header just before the data (_M_p - COW_REP_OFF).
+	if (!has_access_to_memory(addr, sizeof(void*)))
+		return 0;
+
+	size_t data = *(size_t*)addr;
+	if (data == 0 || !has_access_to_memory(data - COW_REP_OFF, COW_REP_OFF))
+		return 0;
+
+	size_t character_count = *(size_t*)(data - COW_REP_OFF);
+	if (character_count == 0 || character_count > 0xFF)
+		return 0;
+
+	addr = data;
 #endif
 
 	// is_ascii and the terminator check read character_count + 1 bytes.
@@ -196,12 +201,28 @@ int get_addr_long(lua_State* L) {
 
 int get_addr_string(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
+#if defined(_WIN32)
 	// Validate the std::string object header is readable before dereferencing it.
 	if (!has_access_to_memory((size_t)addr, sizeof(std::string))) {
 		lua_pushnil(L);
 		return 1;
 	}
 	lua_pushstring(L, (static_cast<std::string*>(addr))->c_str());
+#else
+	// COW std::string: _M_p (offset 0) points straight at the null-terminated data.
+	// Do not call the host's c_str() -- memedit.dll may be built with the modern
+	// CXX11 ABI, which would misinterpret the game's COW string object.
+	if (!has_access_to_memory((size_t)addr, sizeof(void*))) {
+		lua_pushnil(L);
+		return 1;
+	}
+	size_t data = *(size_t*)addr;
+	if (data == 0 || !has_access_to_memory(data, 1)) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushstring(L, (const char*)data);
+#endif
 	return 1;
 }
 
@@ -229,7 +250,7 @@ static size_t get_c_string_ptr(size_t addr) {
 
 int get_addr_value(lua_State* L) {
 	void* addr = (void*)luaL_checkinteger(L, 1);
-	int string_code = get_string_code(L, (size_t)addr);
+	int string_code = get_string_code((size_t)addr);
 
 	if (string_code != 0) {
 #if defined(_WIN32)
@@ -237,7 +258,7 @@ int get_addr_value(lua_State* L) {
 		lua_pushstring(L, (string_code == 1) ? (const char*)addr
 		                                     : (const char*)(*(void**)addr));
 #else
-		// libstdc++: _M_p (offset 0) points at the chars for both SSO and heap.
+		// libstdc++ COW: _M_p (offset 0) points straight at the null-terminated chars.
 		lua_pushstring(L, *(const char**)addr);
 #endif
 		return 1;
